@@ -1,0 +1,76 @@
+name: CI
+
+# Static checks, unit tests (kinematics, pick runner with simulated Dobot and
+# gripper, vision messages) and the MqttLink test through a real mosquitto.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**/*.md", "docs/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  RUFF_VERSION: "0.16.9"       # pinned: a new ruff release must not change the result on its own
+
+jobs:
+  static:
+    name: static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python -m pip install "ruff==${RUFF_VERSION}"
+      - name: Syntax errors and undefined names (ruff E9, F63, F7, F82)
+        run: ruff check --output-format=github --select E9,F63,F7,F82 .
+      - name: Every module compiles
+        run: python -m compileall -q -x '(^|/)\.git/' .
+
+  tests:
+    name: tests (Python ${{ matrix.python }})
+    needs: static
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pytest
+      - name: Unit tests
+        run: python -m pytest -q -rs -k "not real_broker" --junitxml=reports/unit.xml
+      - name: Start mosquitto on localhost:1883
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends mosquitto
+          sudo systemctl start mosquitto
+          timeout 15 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/1883) 2>/dev/null; do sleep 0.5; done'
+      - name: MQTT integration test (MqttLink through the broker)
+        env:
+          MQTT_TEST_BROKER: 127.0.0.1
+        run: python -m pytest -q -rs -k real_broker --junitxml=reports/integration.xml
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tests-py${{ matrix.python }}
+          path: reports/
+          if-no-files-found: ignore
